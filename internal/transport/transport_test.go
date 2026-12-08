@@ -58,6 +58,59 @@ func TestQUICConnectUnaryAuthenticatesPeer(t *testing.T) {
 	}
 }
 
+func TestUnknownPeerCanReachOnlyJoin(t *testing.T) {
+	alice, bob := node(t, "alice"), node(t, "bob")
+	mux := http.NewServeMux()
+	mux.Handle(agorav1connect.NewTrustServiceHandler(agorav1connect.UnimplementedTrustServiceHandler{}))
+	mux.Handle(agorav1connect.NewSyncServiceHandler(agorav1connect.UnimplementedSyncServiceHandler{}))
+	server := startNode(t, bob, &peerStore{record(bob, "")}, mux, nil)
+	addr := server.UDPAddr().String()
+	dialer := newDialer(t, alice, addr, bob)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	conn, err := dialer.Dial(ctx, bob.NodeID())
+	if err != nil {
+		t.Fatalf("unknown peer could not establish a connection for Join: %v", err)
+	}
+	baseURL := "https://" + addr + "/"
+	join := agorav1connect.NewTrustServiceClient(conn.HTTPClient(), baseURL)
+	if _, err := join.Join(ctx, connect.NewRequest(&agorav1.JoinRequest{})); connect.CodeOf(err) != connect.CodeUnimplemented {
+		t.Fatalf("Join returned %v; want to reach the registered Join handler", err)
+	}
+	sync := agorav1connect.NewSyncServiceClient(conn.HTTPClient(), baseURL)
+	stream, err := sync.Pull(ctx, connect.NewRequest(&agorav1.PullRequest{}))
+	if err == nil {
+		defer stream.Close()
+		if stream.Receive() {
+			t.Fatal("unknown peer received a SyncService response")
+		}
+		err = stream.Err()
+	}
+	if connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("unknown peer called SyncService: %v; want permission denied", err)
+	}
+}
+
+func TestJoinRejectsKnownPeerWithMismatchedCertificate(t *testing.T) {
+	alice, bob := node(t, "alice"), node(t, "bob")
+	replacement := node(t, alice.NodeID())
+	mux := http.NewServeMux()
+	mux.Handle(agorav1connect.NewTrustServiceHandler(agorav1connect.UnimplementedTrustServiceHandler{}))
+	server := startNode(t, bob, &peerStore{record(alice, "")}, mux, nil)
+	addr := server.UDPAddr().String()
+	dialer := newDialer(t, replacement, addr, bob)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	conn, err := dialer.Dial(ctx, bob.NodeID())
+	if err != nil {
+		return // QUIC can report the server's TLS rejection at dial or at first use.
+	}
+	join := agorav1connect.NewTrustServiceClient(conn.HTTPClient(), "https://"+addr+"/")
+	if _, err := join.Join(ctx, connect.NewRequest(&agorav1.JoinRequest{})); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("Join returned %v; want TLS rejection for a known peer with the wrong pin", err)
+	}
+}
+
 func TestDialRejectsUnexpectedCertificatePin(t *testing.T) {
 	alice, bob := node(t, "alice"), node(t, "bob")
 	server := startNode(t, bob, &peerStore{record(alice, "")}, http.NewServeMux(), nil)

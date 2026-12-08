@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package agora.v1;
+
+option go_package = "github.com/linze0721/agora/gen/agora/v1;agorav1";
+
+// TrustService establishes trust using a one-time invite.
+service TrustService {
+  rpc Join(JoinRequest) returns (JoinResponse);
+}
+
+message JoinRequest {
+  string node_id = 1; // Must match the TLS client certificate Common Name.
+  bytes ed25519_pub = 2;
+  bytes cert_hash = 3;
+  bytes mac = 4; // InviteMAC(code, node_id, cert_hash).
+  repeated string addrs = 5; // Optional host:port candidates for reaching the joiner.
+}
+
+message JoinResponse {
+  bool accepted = 1;
+  string reason = 2;
+  string host_node_id = 3;
+  bytes host_ed25519_pub = 4;
+  bytes host_cert_hash = 5;
+  bytes host_mac = 6; // InviteMAC(code, host_node_id, host_cert_hash).
+}

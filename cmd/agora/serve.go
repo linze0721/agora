@@ -30,6 +30,7 @@ import (
 	"github.com/linze0721/agora/internal/store"
 	"github.com/linze0721/agora/internal/sync"
 	"github.com/linze0721/agora/internal/transport"
+	"github.com/linze0721/agora/internal/trust"
 	"go.etcd.io/bbolt"
 )
 
@@ -107,6 +108,7 @@ func serve(ctx context.Context, cfgPath string) error {
 	mux.Handle(syncPath, syncH)
 	mux.Handle(relayPath, relayH)
 	mux.Handle(adminPath, adminH)
+	mux.Handle(agorav1connect.NewTrustServiceHandler(trust.NewServer(n.id, n.peers, n.db)))
 
 	// QUIC 裸隧道回调：从 conn 提取认证身份，塞 ctx 后交给 relay
 	onTunnel := func(conn net.Conn, meta transport.TunnelMeta) {

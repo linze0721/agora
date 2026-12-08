@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net"
@@ -10,7 +11,6 @@ import (
 	"time"
 
 	"github.com/linze0721/agora/internal/contracts"
-	"github.com/linze0721/agora/internal/peerctx"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
@@ -66,9 +66,7 @@ func New(cfg Config) (*Transport, error) {
 		_ = udp.Close()
 		return nil, fmt.Errorf("listen TCP: %w", err)
 	}
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cfg.Mux.ServeHTTP(w, r.WithContext(peerctx.WithPeerNode(r.Context(), peerNode(r.TLS))))
-	})
+	handler := RequireTrusted(cfg.Verify, cfg.Mux)
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
 	ctx, stop := context.WithCancel(context.Background())
@@ -78,7 +76,7 @@ func New(cfg Config) (*Transport, error) {
 		h2:        &http.Server{Handler: handler, TLSConfig: pinConfig(cfg.ID, cfg.Verify, "", alpnH2), Protocols: protocols, ReadHeaderTimeout: headerTimeout},
 		acceptCtx: ctx, stop: stop, accepting: make(chan struct{}),
 	}
-	go t.acceptQUIC(cfg.OnTunnel)
+	go t.acceptQUIC(cfg.Verify, cfg.OnTunnel)
 	go func() { _ = t.h2.ServeTLS(tcp, "", "") }()
 	return t, nil
 }
@@ -87,7 +85,7 @@ func New(cfg Config) (*Transport, error) {
 func (t *Transport) UDPAddr() net.Addr { return t.listener.Addr() }
 func (t *Transport) TCPAddr() net.Addr { return t.tcp.Addr() }
 
-func (t *Transport) acceptQUIC(onTunnel func(net.Conn, TunnelMeta)) {
+func (t *Transport) acceptQUIC(verify contracts.VerifyPeer, onTunnel func(net.Conn, TunnelMeta)) {
 	defer close(t.accepting)
 	for {
 		conn, err := t.listener.Accept(t.acceptCtx)
@@ -106,12 +104,13 @@ func (t *Transport) acceptQUIC(onTunnel func(net.Conn, TunnelMeta)) {
 				_ = conn.CloseWithError(0, "tunnels are disabled")
 				continue
 			}
-			go t.acceptTunnels(conn, peerNode(&state), onTunnel)
+			cert := state.PeerCertificates[0]
+			go t.acceptTunnels(conn, cert.Subject.CommonName, sha256.Sum256(cert.Raw), verify, onTunnel)
 		}
 	}
 }
 
-func (t *Transport) acceptTunnels(conn *quic.Conn, nodeID string, onTunnel func(net.Conn, TunnelMeta)) {
+func (t *Transport) acceptTunnels(conn *quic.Conn, nodeID string, pin [sha256.Size]byte, verify contracts.VerifyPeer, onTunnel func(net.Conn, TunnelMeta)) {
 	for {
 		stream, err := conn.AcceptStream(t.acceptCtx)
 		if err != nil {
@@ -121,7 +120,7 @@ func (t *Transport) acceptTunnels(conn *quic.Conn, nodeID string, onTunnel func(
 			c := &rawTunnel{Stream: stream, local: conn.LocalAddr(), remote: conn.RemoteAddr(), peer: nodeID}
 			_ = c.SetReadDeadline(time.Now().Add(headerTimeout))
 			meta, err := ReadTunnelHeader(c)
-			if err != nil {
+			if err != nil || verify(nodeID, pin[:]) != nil {
 				_ = c.Close()
 				return
 			}
