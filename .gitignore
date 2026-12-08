@@ -1,0 +1,4 @@
+/agora
+/gen/*.test
+*.db
+/tmp/

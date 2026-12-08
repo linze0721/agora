@@ -1,0 +1,51 @@
+syntax = "proto3";
+
+package agora.v1;
+
+option go_package = "github.com/linze0721/agora/gen/agora/v1;agorav1";
+
+import "agora/v1/types.proto";
+
+// 消息同步服务：节点间长连接 + 补拉 + topic 订阅协商。
+service SyncService {
+  // Sync 双向流：连接建立后双方先发 SyncHello，
+  // 之后实时 Push/Ack；补拉用 Pull RPC 批量进行。
+  rpc Sync(stream SyncMessage) returns (stream SyncMessage);
+
+  // Pull 补拉：按 seq 拉取本节点发件日志（含 topic 广播）。
+  rpc Pull(PullRequest) returns (stream PullResponse);
+}
+
+message SyncMessage {
+  oneof msg {
+    SyncHello hello = 1;
+    Push push = 2;
+    PushAck ack = 3;
+  }
+}
+
+message SyncHello {
+  NodeIdentity identity = 1;
+  uint64 last_received_seq = 2; // 我确认收到你的最后 seq，对方据此决定是否提示补拉
+  repeated string topics = 3;   // 我订阅的 topic
+}
+
+message Push {
+  Envelope envelope = 1;
+}
+
+message PushAck {
+  uint64 seq = 1;
+  string msg_id = 2;
+}
+
+message PullRequest {
+  uint64 from_seq = 1;  // exclusive：从 from_seq+1 开始
+  uint32 max = 2;       // 单次上限，服务端可再压低
+  repeated string topics = 3; // 只拉这些 topic（空 = 全部我有权的）
+}
+
+message PullResponse {
+  Envelope envelope = 1;
+  uint64 high_watermark = 2; // 发送方当前最大 seq
+}

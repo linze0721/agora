@@ -1,0 +1,102 @@
+syntax = "proto3";
+
+package agora.v1;
+
+option go_package = "github.com/linze0721/agora/gen/agora/v1;agorav1";
+
+import "agora/v1/types.proto";
+
+// 跳板服务：HTTP 转发、文件读写。
+// TCP 隧道不走这里：QUIC 模式是 agora/tun 裸流；
+// 降级(TCP)模式用本服务的 Tunnel bidi 流承载。
+service RelayService {
+  rpc RelayHTTP(RelayHTTPRequest) returns (stream RelayHTTPResponse);
+  rpc FSRead(FSReadRequest) returns (stream FSReadResponse);
+  rpc FSWrite(stream FSWriteRequest) returns (FSWriteResponse);
+  rpc FSList(FSListRequest) returns (FSListResponse);
+  // Tunnel 仅用于 UDP 不可用的降级模式。首帧必须是 TunnelOpen。
+  rpc Tunnel(stream TunnelFrame) returns (stream TunnelFrame);
+}
+
+message RelayHTTPRequest {
+  string grant_id = 1;
+  string method = 2;
+  string url = 3;
+  map<string, string> headers = 4;
+  bytes body = 5; // <= 1MiB，更大先上传 blob 再传 blob_ref
+  BlobRef body_blob = 6;
+  uint32 timeout_ms = 7;
+}
+
+message RelayHTTPResponse {
+  // 首帧带 status/headers，后续帧只有 body_chunk。
+  uint32 status = 1;
+  map<string, string> headers = 2;
+  bytes body_chunk = 3;
+  bool final = 4;
+}
+
+message FSReadRequest {
+  string grant_id = 1;
+  string path = 2;
+  uint64 offset = 3;
+  uint32 len = 4; // 单帧上限 256KiB，服务端截断
+}
+
+message FSReadResponse {
+  bytes data = 1;
+  uint64 size = 2;   // 文件总大小（首帧）
+  bool eof = 3;
+}
+
+message FSWriteRequest {
+  // 首帧带元数据，后续帧只带 data。
+  string grant_id = 1;
+  string path = 2;
+  bytes data = 3;
+  bool final = 4;
+}
+
+message FSWriteResponse {
+  uint64 written = 1;
+  string sha256 = 2;
+}
+
+message FSListRequest {
+  string grant_id = 1;
+  string path = 2;
+}
+
+message FSListResponse {
+  repeated FSEntry entries = 1;
+}
+
+message FSEntry {
+  string name = 1;
+  uint64 size = 2;
+  bool is_dir = 3;
+  int64 mod_time = 4;
+}
+
+// TunnelFrame 降级模式隧道帧。
+message TunnelFrame {
+  oneof frame {
+    TunnelOpen open = 1;
+    TunnelData data = 2;
+    TunnelClose close = 3;
+  }
+}
+
+message TunnelOpen {
+  string grant_id = 1;
+  string target_host = 2;
+  uint32 target_port = 3;
+}
+
+message TunnelData {
+  bytes data = 1;
+}
+
+message TunnelClose {
+  string error = 1;
+}

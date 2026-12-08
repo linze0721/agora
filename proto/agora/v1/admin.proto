@@ -1,0 +1,99 @@
+syntax = "proto3";
+
+package agora.v1;
+
+option go_package = "github.com/linze0721/agora/gen/agora/v1;agorav1";
+
+import "agora/v1/types.proto";
+
+// 控制面杂项：grant 登记、blob 传输、witness 交换。
+service AdminService {
+  // GrantPresent 被授权方向签发方登记持有的 grant。
+  rpc GrantPresent(GrantPresentRequest) returns (GrantPresentResponse);
+
+  // BlobPut/BlobGet 分块传输（256KiB 帧）。
+  rpc BlobPut(stream BlobPutRequest) returns (BlobPutResponse);
+  rpc BlobGet(BlobGetRequest) returns (stream BlobGetResponse);
+
+  // WitnessPublish 节点互发链头见证（fire-and-forget）。
+  rpc WitnessPublish(WitnessPublishRequest) returns (WitnessPublishResponse);
+
+  // AuditQuery 被授权方拉取与自己相关的审计记录（含间隙哈希头）。
+  rpc AuditQuery(AuditQueryRequest) returns (AuditQueryResponse);
+
+  // PeerInfo 握手/巡检。
+  rpc PeerInfo(PeerInfoRequest) returns (PeerInfoResponse);
+}
+
+message GrantPresentRequest {
+  Grant grant = 1;
+}
+
+message GrantPresentResponse {
+  bool accepted = 1;
+  string reason = 2;
+}
+
+message BlobPutRequest {
+  // 首帧带元数据。
+  string sha256 = 1;
+  uint64 size = 2;
+  string mime = 3;
+  string name = 4;
+  bytes chunk = 5;
+  uint64 offset = 6;
+  bool final = 7;
+}
+
+message BlobPutResponse {
+  string sha256 = 1;
+  bool already_had = 2;
+}
+
+message BlobGetRequest {
+  string sha256 = 1;
+  uint64 offset = 2;
+  uint32 len = 3;
+}
+
+message BlobGetResponse {
+  bytes chunk = 1;
+  uint64 size = 2;
+  string mime = 3;
+  string name = 4;
+  bool eof = 5;
+}
+
+message WitnessPublishRequest {
+  ChainHead head = 1;
+}
+
+message WitnessPublishResponse {}
+
+message AuditQueryRequest {
+  string grant_id = 1;
+  uint64 from_seq = 2;
+}
+
+message AuditQueryResponse {
+  // 与 grant 相关的完整记录。
+  repeated AuditRecord records = 1;
+  // 间隙段：让请求方能验证链连续性（只有哈希与 seq）。
+  repeated AuditGap gaps = 2;
+  ChainHead head = 3;
+}
+
+message AuditGap {
+  uint64 from_seq = 1;
+  uint64 to_seq = 2;
+  bytes hash_at_to = 3; // to_seq 处记录的哈希
+}
+
+message PeerInfoRequest {}
+
+message PeerInfoResponse {
+  NodeIdentity identity = 1;
+  repeated string topics = 2;
+  uint64 outbox_high = 3;
+  string version = 4;
+}
