@@ -24,6 +24,7 @@ func usage() {
   invite                       生成一次性邀请码
   join <host:port> <code>      用邀请码加入
   seed add <host:port>         加静态种子
+  seed list                    列出静态种子
   peers                        peer 列表
 
 agent 管理:
@@ -47,6 +48,7 @@ agent 管理:
   audit head|verify|query <grant-id>|witness <node-id>
 
 桥接:
+  bridge init --agent <name> --node <host:port> --cred <file>   生成桥接密钥
   bridge --node <host:port> --cred <file>   stdio MCP 桥接
 
 全局参数:
@@ -81,10 +83,30 @@ func main() {
 		err = cmdAgent(args[1:])
 	case "audit":
 		err = cmdAudit(args[1:])
-	case "trust", "untrust", "invite", "join", "seed", "peers",
-		"grant", "send", "broadcast", "inbox", "topic",
-		"bridge":
-		err = fmt.Errorf("%s: 待在线功能集成后实现", args[0])
+	case "trust":
+		err = cmdTrust(args[1:], true)
+	case "untrust":
+		err = cmdTrust(args[1:], false)
+	case "invite":
+		err = cmdInvite(args[1:])
+	case "join":
+		err = cmdJoin(ctx, args[1:])
+	case "seed":
+		err = cmdSeed(args[1:])
+	case "peers":
+		err = cmdPeers(args[1:])
+	case "grant":
+		err = cmdGrant(ctx, args[1:])
+	case "send":
+		err = cmdSend(ctx, args[1:], false)
+	case "broadcast":
+		err = cmdSend(ctx, args[1:], true)
+	case "inbox":
+		err = cmdInbox(args[1:])
+	case "topic":
+		err = cmdTopic(args[1:])
+	case "bridge":
+		err = cmdBridge(ctx, args[1:])
 	case "-h", "--help", "help":
 		usage()
 	default:

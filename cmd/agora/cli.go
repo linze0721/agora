@@ -1,11 +1,12 @@
 package main
 
-// 立即可用的 CLI 子命令：agent / invite / topic / audit。
-// 它们直接操作本地 bbolt，不需要节点在线。
+// Local CLI commands use the same persistent node state as serve.
 
 import (
+	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/linze0721/agora/internal/audit"
 	"github.com/linze0721/agora/internal/mcp"
@@ -13,6 +14,14 @@ import (
 
 	"go.etcd.io/bbolt"
 )
+
+func loadCLINode() (*node, error) {
+	n, err := loadNode(configPath())
+	if errors.Is(err, bbolt.ErrTimeout) {
+		return nil, fmt.Errorf("本机数据库被占用；请先停止使用同一 data_dir 的 agora serve，再运行此命令: %w", err)
+	}
+	return n, err
+}
 
 func cmdAgent(args []string) error {
 	if len(args) < 1 {
@@ -120,24 +129,30 @@ func cmdAudit(args []string) error {
 	return fmt.Errorf("未知 audit 子命令 %q（query 需要在线查询参数，待补）", args[0])
 }
 
-// listTopicsCLI 列订阅 topic。
-func cmdTopic(args []string, n *node) error {
-	if len(args) >= 1 && args[0] == "ls" {
-		for _, t := range listTopics(n.db) {
-			fmt.Println(" ", t)
-		}
-		return nil
+func cmdTopic(args []string) error {
+	list := len(args) == 1 && args[0] == "ls"
+	update := len(args) == 2 && (args[0] == "subscribe" || args[0] == "unsubscribe") && strings.TrimSpace(args[1]) != ""
+	if !list && !update {
+		return fmt.Errorf("用法: agora topic subscribe <topic> | unsubscribe <topic> | ls")
 	}
-	if len(args) < 2 {
-		return fmt.Errorf("用法: agora topic subscribe|unsubscribe|ls <t>")
+	n, err := loadCLINode()
+	if err != nil {
+		return err
 	}
-	topic := args[1]
-	subscribe := args[0] == "subscribe"
+	defer n.db.Close()
+	if list {
+		return n.db.View(func(tx *bbolt.Tx) error {
+			return tx.Bucket(store.BucketTopics).ForEach(func(k, _ []byte) error {
+				_, err := fmt.Printf("%s\n", k)
+				return err
+			})
+		})
+	}
 	return n.db.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(store.BucketTopics)
-		if subscribe {
-			return b.Put([]byte(topic), []byte{1})
+		if args[0] == "subscribe" {
+			return b.Put([]byte(args[1]), []byte{1})
 		}
-		return b.Delete([]byte(topic))
+		return b.Delete([]byte(args[1]))
 	})
 }
