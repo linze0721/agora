@@ -138,6 +138,9 @@ func TestInviteBootstrapsTrustOverHTTP2(t *testing.T) {
 	if _, err := pull(ctx, syncClient); connect.CodeOf(err) != connect.CodePermissionDenied {
 		t.Fatalf("after pin changed, the old connection returned %v; want permission denied", err)
 	}
+	if _, err := joinClient.Join(ctx, connect.NewRequest(&agorav1.JoinRequest{})); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("after pin changed, the old connection reached Join: %v; want permission denied", err)
+	}
 }
 
 func openDB(t *testing.T, path string) *store.DB {
