@@ -265,6 +265,33 @@ func TestPeerStoreRejectsTrustedWithoutMatchingPub(t *testing.T) {
 	}
 }
 
+// 自报显示名只改名字，信任、吊销、pin、地址都保持不变。
+func TestPeerStoreSetDisplayNameKeepsTrustState(t *testing.T) {
+	db := openDB(t, filepath.Join(t.TempDir(), "agora.db"))
+	defer db.Close()
+	ps := NewPeerStore(db)
+	pub, _, _ := ed25519.GenerateKey(nil)
+	id := NodeIDFromPub(pub)
+	want := contracts.PeerRecord{NodeID: id, Ed25519Pub: pub, CertHash: []byte{1, 2}, Addrs: []string{"10.0.0.1:7400"}, Trusted: true}
+	if err := ps.Put(&want); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.SetDisplayName(id, "alpha"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.SetDisplayName(id, "bad\x00name"); err == nil {
+		t.Error("control characters must be refused")
+	}
+	got, err := ps.Get(id)
+	want.DisplayName = "alpha"
+	if err != nil || got.DisplayName != want.DisplayName || !got.Trusted || got.Revoked || !bytes.Equal(got.CertHash, want.CertHash) || len(got.Addrs) != 1 {
+		t.Fatalf("got %+v, want %+v: %v", got, want, err)
+	}
+	if err := ps.SetDisplayName("unknownunknownunknownunknownunkn", "x"); !errors.Is(err, ErrPeerNotFound) {
+		t.Fatalf("unknown peer: %v", err)
+	}
+}
+
 func TestVerifyPeerCert(t *testing.T) {
 	db := openDB(t, filepath.Join(t.TempDir(), "agora.db"))
 	defer db.Close()

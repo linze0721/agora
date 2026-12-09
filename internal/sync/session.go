@@ -22,7 +22,8 @@ type bidi interface {
 	Receive() (*agorav1.SyncMessage, error)
 }
 
-func runSession(ctx context.Context, stream bidi, peer string, id contracts.Identity, topics []string, outbox *Outbox, inbox contracts.Inbox, cursor *receiveCursor) error {
+// onHello（可空）在对端 hello 通过校验后调用一次。
+func runSession(ctx context.Context, stream bidi, peer string, id contracts.Identity, topics []string, outbox *Outbox, inbox contracts.Inbox, cursor *receiveCursor, onHello func(*agorav1.SyncHello)) error {
 	hello := &agorav1.SyncHello{
 		Identity: &agorav1.NodeIdentity{
 			NodeId:      id.NodeID(),
@@ -43,6 +44,9 @@ func runSession(ctx context.Context, stream bidi, peer string, id contracts.Iden
 	remote := first.GetHello()
 	if remote.GetIdentity().GetNodeId() != peer {
 		return protocolError("expected hello for %q", peer)
+	}
+	if onHello != nil {
+		onHello(remote)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

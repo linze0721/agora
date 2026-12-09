@@ -40,7 +40,6 @@ func NodeIDFromPub(pub ed25519.PublicKey) string {
 
 // Identity 本节点身份，实现 contracts.Identity。
 type Identity struct {
-	db       *store.DB
 	nodeID   string
 	priv     ed25519.PrivateKey
 	pub      ed25519.PublicKey
@@ -48,8 +47,10 @@ type Identity struct {
 	cert     tls.Certificate
 	certHash []byte
 
+	// save 把落盘内容写回身份所在的存储（db 或文件）。
+	save func(stored) error
 	mu   sync.RWMutex
-	name string
+	keys stored // keys.name 受 mu 保护
 }
 
 var _ contracts.Identity = (*Identity)(nil)
@@ -90,14 +91,18 @@ func LoadOrCreate(db *store.DB, displayName string) (*Identity, error) {
 			return nil, fmt.Errorf("create identity: %w", err)
 		}
 	}
-	id, err := s.identity(db)
+	id, err := s.identity(func(s stored) error {
+		return db.Update(func(tx *bbolt.Tx) error {
+			return tx.Bucket(store.BucketIdentity).Put(keyName, []byte(s.name))
+		})
+	})
 	if err != nil {
 		return nil, fmt.Errorf("load identity: %w", err)
 	}
 	return id, nil
 }
 
-// stored 是 BucketIdentity 的落盘内容（已拷出事务）。
+// stored 是身份的落盘内容（已拷出事务），db 与文件两种存储共用。
 type stored struct {
 	seed, rsaKey, cert []byte
 	name               string
@@ -143,7 +148,7 @@ func generate() (stored, error) {
 	return stored{seed: priv.Seed(), rsaKey: pkcs8, cert: der}, nil
 }
 
-func (s stored) identity(db *store.DB) (*Identity, error) {
+func (s stored) identity(save func(stored) error) (*Identity, error) {
 	if len(s.seed) != ed25519.SeedSize {
 		return nil, errors.New("corrupt ed25519 seed")
 	}
@@ -163,14 +168,14 @@ func (s stored) identity(db *store.DB) (*Identity, error) {
 	pub := priv.Public().(ed25519.PublicKey)
 	sum := sha256.Sum256(s.cert)
 	return &Identity{
-		db:       db,
 		nodeID:   NodeIDFromPub(pub),
 		priv:     priv,
 		pub:      pub,
 		rsaKey:   rsaKey,
 		cert:     tls.Certificate{Certificate: [][]byte{s.cert}, PrivateKey: rsaKey, Leaf: leaf},
 		certHash: sum[:],
-		name:     s.name,
+		save:     save,
+		keys:     s,
 	}, nil
 }
 
@@ -179,19 +184,19 @@ func (id *Identity) NodeID() string { return id.nodeID }
 func (id *Identity) DisplayName() string {
 	id.mu.RLock()
 	defer id.mu.RUnlock()
-	return id.name
+	return id.keys.name
 }
 
 // UpdateDisplayName 持久化新显示名。显示名只是提示，不影响身份。
 func (id *Identity) UpdateDisplayName(name string) error {
 	id.mu.Lock()
 	defer id.mu.Unlock()
-	if err := id.db.Update(func(tx *bbolt.Tx) error {
-		return tx.Bucket(store.BucketIdentity).Put(keyName, []byte(name))
-	}); err != nil {
+	s := id.keys
+	s.name = name
+	if err := id.save(s); err != nil {
 		return fmt.Errorf("update display name: %w", err)
 	}
-	id.name = name
+	id.keys.name = name
 	return nil
 }
 

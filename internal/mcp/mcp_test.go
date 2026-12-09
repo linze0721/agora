@@ -62,6 +62,29 @@ func TestAgentTokensCanBeRevokedIndividually(t *testing.T) {
 	}
 }
 
+func TestTokenForFindsAgentTokenByName(t *testing.T) {
+	tokens := agora.NewTokenStore(openStore(t))
+	if _, ok := tokens.TokenFor("cli"); ok {
+		t.Fatal("TokenFor must miss before the agent is added")
+	}
+	if _, err := tokens.Add("alice"); err != nil {
+		t.Fatal(err)
+	}
+	cli, err := tokens.Add("cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := tokens.TokenFor("cli"); !ok || got != cli {
+		t.Fatalf("TokenFor(cli) = %q, %t; want %q", got, ok, cli)
+	}
+	if err := tokens.Revoke(cli); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := tokens.TokenFor("cli"); ok {
+		t.Fatalf("TokenFor returned revoked token %q", got)
+	}
+}
+
 func testContext(t *testing.T) context.Context {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)

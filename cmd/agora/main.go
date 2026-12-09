@@ -7,6 +7,9 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+
+	"github.com/linze0721/agora/internal/identity"
+	agmcp "github.com/linze0721/agora/internal/mcp"
 )
 
 func usage() {
@@ -78,23 +81,23 @@ func main() {
 	case "serve":
 		err = serve(ctx, configPath())
 	case "status":
-		err = cmdStatus()
+		err = cmdStatus(ctx)
 	case "agent":
-		err = cmdAgent(args[1:])
+		err = cmdAgent(ctx, args[1:])
 	case "audit":
-		err = cmdAudit(args[1:])
+		err = cmdAudit(ctx, args[1:])
 	case "trust":
-		err = cmdTrust(args[1:], true)
+		err = cmdTrust(ctx, args[1:], true)
 	case "untrust":
-		err = cmdTrust(args[1:], false)
+		err = cmdTrust(ctx, args[1:], false)
 	case "invite":
-		err = cmdInvite(args[1:])
+		err = cmdInvite(ctx, args[1:])
 	case "join":
 		err = cmdJoin(ctx, args[1:])
 	case "seed":
 		err = cmdSeed(args[1:])
 	case "peers":
-		err = cmdPeers(args[1:])
+		err = cmdPeers(ctx, args[1:])
 	case "grant":
 		err = cmdGrant(ctx, args[1:])
 	case "send":
@@ -102,9 +105,9 @@ func main() {
 	case "broadcast":
 		err = cmdSend(ctx, args[1:], true)
 	case "inbox":
-		err = cmdInbox(args[1:])
+		err = cmdInbox(ctx, args[1:])
 	case "topic":
-		err = cmdTopic(args[1:])
+		err = cmdTopic(ctx, args[1:])
 	case "bridge":
 		err = cmdBridge(ctx, args[1:])
 	case "-h", "--help", "help":
@@ -128,14 +131,36 @@ func configPath() string {
 	return home + "/.agora/config.yaml"
 }
 
-func cmdStatus() error {
-	n, err := loadNode(configPath())
+func cmdStatus(ctx context.Context) error {
+	oc, err := onlineSession(ctx)
 	if err != nil {
 		return err
 	}
-	defer n.db.Close()
-	peers, _ := n.peers.List()
-	fmt.Printf("node_id: %s\nname:    %s\npeers:   %d\n", n.id.NodeID(), n.id.DisplayName(), len(peers))
+	var (
+		id    *identity.Identity
+		peers []agmcp.PeerSummary
+	)
+	if oc != nil {
+		// 在线：身份读文件（无锁），peer 走 agora_peers。
+		defer oc.close()
+		if id, _, err = loadCLIIdentity(configPath()); err != nil {
+			return err
+		}
+		if peers, err = onlinePeers(ctx, oc); err != nil {
+			return err
+		}
+	} else {
+		n, err := loadCLINode()
+		if err != nil {
+			return err
+		}
+		defer n.db.Close()
+		id = n.id
+		if peers, err = storedPeers(n); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("node_id: %s\nname:    %s\npeers:   %d\n", id.NodeID(), id.DisplayName(), len(peers))
 	for _, p := range peers {
 		fmt.Printf("  %s %s trusted=%v revoked=%v addrs=%v\n", p.NodeID, p.DisplayName, p.Trusted, p.Revoked, p.Addrs)
 	}

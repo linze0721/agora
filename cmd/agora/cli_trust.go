@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -21,13 +22,27 @@ import (
 	"github.com/linze0721/agora/gen/agora/v1/agorav1connect"
 	"github.com/linze0721/agora/internal/contracts"
 	"github.com/linze0721/agora/internal/identity"
+	agmcp "github.com/linze0721/agora/internal/mcp"
 	"github.com/linze0721/agora/internal/trust"
 	"golang.org/x/net/http2"
 )
 
-func cmdInvite(args []string) error {
+func cmdInvite(ctx context.Context, args []string) error {
 	if len(args) != 0 {
 		return fmt.Errorf("用法: agora invite")
+	}
+	oc, err := onlineSession(ctx)
+	if err != nil {
+		return err
+	}
+	if oc != nil {
+		defer oc.close()
+		out, err := callInto[agmcp.InviteOutput](ctx, oc, "agora_invite", nil)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Printf("%s\n一次性邀请码，%d 分钟有效。\n", out.Code, out.TTLSeconds/60)
+		return err
 	}
 	n, err := loadCLINode()
 	if err != nil {
@@ -38,7 +53,8 @@ func cmdInvite(args []string) error {
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Printf("%s\n一次性邀请码，%d 分钟有效。\n", code, identity.InviteTTL/time.Minute)
+	// 码已存入 db，但只有运行中的 serve 能受理 Join。
+	_, err = fmt.Printf("%s\n一次性邀请码，%d 分钟有效。\n本机节点未运行：请在有效期内启动 agora serve，对方才能 join。\n", code, identity.InviteTTL/time.Minute)
 	return err
 }
 
@@ -54,14 +70,22 @@ func cmdJoin(ctx context.Context, args []string) error {
 	if len(code) != 8 {
 		return fmt.Errorf("无效邀请码，需要 8 位邀请码")
 	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	oc, err := onlineSession(ctx)
+	if err != nil {
+		return err
+	}
+	if oc != nil {
+		defer oc.close()
+		return joinOnline(ctx, oc, addr, code)
+	}
 	n, err := loadCLINode()
 	if err != nil {
 		return err
 	}
 	defer n.db.Close()
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	peer, err := joinPeer(ctx, n, addr, code)
+	peer, err := joinPeer(ctx, n.id, n.cfg.RPCPort, n.peers.Get, addr, code)
 	if err != nil {
 		return err
 	}
@@ -72,8 +96,48 @@ func cmdJoin(ctx context.Context, args []string) error {
 	return err
 }
 
-func joinPeer(ctx context.Context, n *node, addr, code string) (*contracts.PeerRecord, error) {
-	cfg := n.id.TLSConfig("h2")
+// joinOnline 在 CLI 侧用文件身份握手，再经 agora_peer_import 让在线的 serve 落库。
+func joinOnline(ctx context.Context, oc *onlineClient, addr, code string) error {
+	id, cfg, err := loadCLIIdentity(configPath())
+	if err != nil {
+		return err
+	}
+	known, err := onlinePeers(ctx, oc)
+	if err != nil {
+		return err
+	}
+	lookup := func(nodeID string) (*contracts.PeerRecord, error) {
+		for _, p := range known {
+			if p.NodeID != nodeID {
+				continue
+			}
+			pin, err := base64.StdEncoding.DecodeString(p.CertHash)
+			if err != nil {
+				return nil, fmt.Errorf("decode agora_peers cert_hash of %q: %w", nodeID, err)
+			}
+			return &contracts.PeerRecord{NodeID: p.NodeID, DisplayName: p.DisplayName, CertHash: pin, Addrs: p.Addrs}, nil
+		}
+		return nil, identity.ErrPeerNotFound
+	}
+	peer, err := joinPeer(ctx, id, cfg.RPCPort, lookup, addr, code)
+	if err != nil {
+		return err
+	}
+	encode := base64.StdEncoding.EncodeToString
+	if _, err := oc.call(ctx, "agora_peer_import", agmcp.PeerImportInput{
+		NodeID: peer.NodeID, DisplayName: peer.DisplayName, Ed25519Pub: encode(peer.Ed25519Pub),
+		CertHash: encode(peer.CertHash), Addrs: peer.Addrs, Trusted: true,
+	}); err != nil {
+		return fmt.Errorf("保存签发邀请码的节点: %w", err)
+	}
+	_, err = fmt.Printf("node_id=%s trusted=true\n", peer.NodeID)
+	return err
+}
+
+// joinPeer 用身份 id 向 addr 出示邀请码，返回已校验并合并进 lookup 现有记录的受信 peer（未落库）。
+// 握手是裸 TLS 连接，不需要 db；lookup 只用于核对已有 pin，查无记录时返回 identity.ErrPeerNotFound。
+func joinPeer(ctx context.Context, id *identity.Identity, rpcPort int, lookup func(nodeID string) (*contracts.PeerRecord, error), addr, code string) (*contracts.PeerRecord, error) {
+	cfg := id.TLSConfig("h2")
 	// A new peer is not pinned yet. The Join response must authenticate the
 	// certificate on this exact connection before it can grant any trust.
 	cfg.InsecureSkipVerify = true
@@ -89,10 +153,10 @@ func joinPeer(ctx context.Context, n *node, addr, code string) (*contracts.PeerR
 	}
 	cert := state.PeerCertificates[0]
 	hostID, pin := cert.Subject.CommonName, sha256.Sum256(cert.Raw)
-	if hostID == "" || hostID == n.id.NodeID() {
+	if hostID == "" || hostID == id.NodeID() {
 		return nil, fmt.Errorf("对端证书节点 ID 无效")
 	}
-	peer, err := n.peers.Get(hostID)
+	peer, err := lookup(hostID)
 	if errors.Is(err, identity.ErrPeerNotFound) {
 		peer = &contracts.PeerRecord{NodeID: hostID}
 	} else if err != nil {
@@ -107,12 +171,12 @@ func joinPeer(ctx context.Context, n *node, addr, code string) (*contracts.PeerR
 	defer h2.Close()
 
 	req := &agorav1.JoinRequest{
-		NodeId: n.id.NodeID(), Ed25519Pub: n.id.Ed25519Pub(), CertHash: n.id.CertHash(),
-		Mac: identity.InviteMAC(code, n.id.NodeID(), n.id.CertHash()),
+		NodeId: id.NodeID(), Ed25519Pub: id.Ed25519Pub(), CertHash: id.CertHash(),
+		Mac: identity.InviteMAC(code, id.NodeID(), id.CertHash()),
 	}
-	if n.cfg.RPCPort > 0 && n.cfg.RPCPort <= 65535 {
+	if rpcPort > 0 && rpcPort <= 65535 {
 		ip := conn.LocalAddr().(*net.TCPAddr).IP.String()
-		req.Addrs = []string{net.JoinHostPort(ip, strconv.Itoa(n.cfg.RPCPort))}
+		req.Addrs = []string{net.JoinHostPort(ip, strconv.Itoa(rpcPort))}
 	}
 	baseURL := (&url.URL{Scheme: "https", Host: addr}).String()
 	client := agorav1connect.NewTrustServiceClient(joinHTTPClient{h2}, baseURL)

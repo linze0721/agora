@@ -23,6 +23,7 @@ type PeerSync struct {
 	db       *store.DB
 	topicsFn func() []string
 	id       contracts.Identity
+	onHello  func(*agorav1.SyncHello)
 }
 
 func NewPeerSync(nodeID string, conn contracts.Conn, outbox *Outbox, inbox contracts.Inbox, db *store.DB, topicsFn func() []string, id contracts.Identity) *PeerSync {
@@ -47,7 +48,7 @@ func (p *PeerSync) Run(ctx context.Context) (err error) {
 		_ = stream.CloseRequest()
 		_ = stream.CloseResponse()
 	}()
-	return runSession(streamCtx, stream, p.peer, p.id, topics, p.outbox, p.inbox, cursor)
+	return runSession(streamCtx, stream, p.peer, p.id, topics, p.outbox, p.inbox, cursor, p.onHello)
 }
 
 func (p *PeerSync) catchUp(ctx context.Context, cursor *receiveCursor, topics []string) error {

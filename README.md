@@ -9,13 +9,24 @@
 
 设计与协议细节见 [docs/DESIGN.md](docs/DESIGN.md)，CLI 见 [docs/CLI.md](docs/CLI.md)，集成测试计划见 [docs/TESTPLAN.md](docs/TESTPLAN.md)。
 
-## 快速开始（组装完成后）
+## 快速开始
 
 ```sh
 go build ./cmd/agora
 ./agora serve                    # 首次运行生成身份，监听 7400/7410/7411
-./agora agent add claude-main    # 输出 token + MCP 配置片段
 ```
+
+保持节点运行，在另一终端管理 agent 和发送消息。
+
+```sh
+./agora agent add claude-main    # 输出 token + MCP 配置片段
+./agora invite                   # 对方运行 agora join <本机地址:7400> <邀请码>
+./agora peers                    # 查看对方的显示名与 NodeID
+./agora send alice "hello"       # alice 为已建立信任的对方显示名
+./agora inbox
+```
+
+CLI 自动使用运行中的本机节点，停止节点后也可管理本地数据和排队消息。`join` 与 `grant present` 均支持本机节点在线时执行，对方节点须在线。`audit head` 与 `audit verify` 需要先停止本机节点。
 
 ### agent 的 MCP 配置（本机）
 

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	agorav1 "github.com/linze0721/agora/gen/agora/v1"
 	"github.com/linze0721/agora/internal/contracts"
 	"github.com/linze0721/agora/internal/store"
 )
@@ -89,10 +90,26 @@ func (m *Manager) Run(ctx context.Context) error {
 	}
 }
 
+// displayNamer 是可只改显示名的 peer 存储（identity.PeerStore）；不支持时不记录对端名字。
+type displayNamer interface {
+	SetDisplayName(nodeID, name string) error
+}
+
 func (m *Manager) syncPeer(ctx context.Context, peer string) {
 	conn, err := m.dialer.Dial(ctx, peer)
 	if err == nil {
-		err = NewPeerSync(peer, conn, m.outbox, m.inbox, m.db, m.topicsFn, m.id).Run(ctx)
+		ps := NewPeerSync(peer, conn, m.outbox, m.inbox, m.db, m.topicsFn, m.id)
+		if names, ok := m.peers.(displayNamer); ok {
+			// hello 的身份已由传输层按 pin 认证，自报显示名作为寻址提示落库。
+			ps.onHello = func(hello *agorav1.SyncHello) {
+				if name := hello.GetIdentity().GetDisplayName(); name != "" {
+					if err := names.SetDisplayName(peer, name); err != nil {
+						slog.DebugContext(ctx, "peer display name not recorded", "peer", peer, "error", err)
+					}
+				}
+			}
+		}
+		err = ps.Run(ctx)
 	}
 	if err != nil && ctx.Err() == nil {
 		m.dialer.Close(peer)

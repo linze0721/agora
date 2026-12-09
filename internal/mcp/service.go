@@ -9,7 +9,9 @@ import (
 	"sync"
 	"time"
 
+	agorav1 "github.com/linze0721/agora/gen/agora/v1"
 	"github.com/linze0721/agora/internal/contracts"
+	"github.com/linze0721/agora/internal/identity"
 	"github.com/linze0721/agora/internal/store"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -26,13 +28,19 @@ type Deps struct {
 	Inbox    contracts.Inbox
 	Outbox   contracts.Outbox
 	Blobs    contracts.BlobStore
-	Grants   contracts.GrantChecker
+	Grants   GrantStore
 	Tunnels  contracts.TunnelManager
 	Dialer   contracts.Dialer
 	Audit    contracts.AuditLog
-	Peers    contracts.PeerStore
+	Peers    *identity.PeerStore
 	DB       *store.DB
 	PeerAddr func(nodeID string) string
+}
+
+// GrantStore is the grant checker plus importing grants held from other issuers.
+type GrantStore interface {
+	contracts.GrantChecker
+	ImportHeld(g *agorav1.Grant) error
 }
 
 // Service owns one MCP server per agent and the shared Inbox observer.
@@ -41,7 +49,7 @@ type Service struct {
 	schemas *mcp.SchemaCache
 
 	mu      sync.Mutex
-	servers map[string]*mcp.Server
+	servers map[serverKey]*mcp.Server
 	cancel  context.CancelFunc
 	done    chan struct{}
 }
@@ -49,7 +57,7 @@ type Service struct {
 func NewService(deps Deps) *Service {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Service{
-		deps: deps, schemas: mcp.NewSchemaCache(), servers: make(map[string]*mcp.Server),
+		deps: deps, schemas: mcp.NewSchemaCache(), servers: make(map[serverKey]*mcp.Server),
 		cancel: cancel, done: make(chan struct{}),
 	}
 	if deps.Inbox == nil {
@@ -66,11 +74,21 @@ func (s *Service) Close() {
 	<-s.done
 }
 
-// ServerFor returns the cached MCP server bound to agent.
-func (s *Service) ServerFor(agent string) *mcp.Server {
+// ServerFor returns the cached MCP server bound to agent, without admin tools.
+func (s *Service) ServerFor(agent string) *mcp.Server { return s.serverFor(serverKey{agent: agent}) }
+
+// serverKey separates the admin server of AdminAgent on the loopback entrance
+// from the plain server any entrance resolves for the same name.
+type serverKey struct {
+	agent string
+	admin bool
+}
+
+func (s *Service) serverFor(key serverKey) *mcp.Server {
+	agent := key.agent
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if server := s.servers[agent]; server != nil {
+	if server := s.servers[key]; server != nil {
 		return server
 	}
 	validateURI := func(uri string) error {
@@ -94,6 +112,9 @@ func (s *Service) ServerFor(agent string) *mcp.Server {
 	s.addPeerTools(server)
 	s.addTunnelTools(server, agent)
 	s.addRelayTools(server)
+	if key.admin {
+		s.addAdminTools(server)
+	}
 	server.AddResource(&mcp.Resource{
 		URI: inboxURI, Name: "Agora inbox", MIMEType: "application/json",
 		Description: "Read the next page of unread fanout messages, advancing the agent's inbox cursor.",
@@ -110,7 +131,7 @@ func (s *Service) ServerFor(agent string) *mcp.Server {
 			{URI: inboxURI, MIMEType: "application/json", Text: string(text)},
 		}}, nil
 	})
-	s.servers[agent] = server
+	s.servers[key] = server
 	return server
 }
 

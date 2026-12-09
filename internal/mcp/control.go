@@ -12,12 +12,15 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// PeerSummary byte fields are standard base64; cert_hash is the TLS pin.
 type PeerSummary struct {
 	NodeID      string   `json:"node_id"`
 	DisplayName string   `json:"display_name"`
 	Addrs       []string `json:"addrs,omitempty"`
 	Trusted     bool     `json:"trusted"`
 	Revoked     bool     `json:"revoked"`
+	CertHash    string   `json:"cert_hash,omitempty"`
+	Ed25519Pub  string   `json:"ed25519_pub,omitempty"`
 }
 
 type PeersOutput struct {
@@ -93,7 +96,8 @@ func (s *Service) addPeerTools(server *mcp.Server) {
 			}
 			out := PeersOutput{Peers: make([]PeerSummary, len(peers))}
 			for i, peer := range peers {
-				out.Peers[i] = PeerSummary{NodeID: peer.NodeID, DisplayName: peer.DisplayName, Addrs: peer.Addrs, Trusted: peer.Trusted, Revoked: peer.Revoked}
+				out.Peers[i] = PeerSummary{NodeID: peer.NodeID, DisplayName: peer.DisplayName, Addrs: peer.Addrs, Trusted: peer.Trusted, Revoked: peer.Revoked,
+					CertHash: base64.StdEncoding.EncodeToString(peer.CertHash), Ed25519Pub: base64.StdEncoding.EncodeToString(peer.Ed25519Pub)}
 			}
 			return out, nil
 		})

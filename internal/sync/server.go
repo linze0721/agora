@@ -42,7 +42,7 @@ func (s *Server) Sync(ctx context.Context, stream *connect.BidiStream[agorav1.Sy
 			err = errors.Join(err, flushErr)
 		}
 	}()
-	err = runSession(ctx, stream, peer, s.id, s.topicsFn(), s.outbox, s.inbox, cursor)
+	err = runSession(ctx, stream, peer, s.id, s.topicsFn(), s.outbox, s.inbox, cursor, nil)
 	if errors.Is(err, io.EOF) {
 		return nil
 	}

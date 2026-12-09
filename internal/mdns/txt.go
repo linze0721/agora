@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/linze0721/agora/internal/identity"
 )
 
 const pinPrefixLength = 16
@@ -13,15 +15,21 @@ type advertisement struct {
 	nodeID string
 	port   int
 	pin    [pinPrefixLength]byte
+	name   string // 自报显示名，可空
 }
 
-func encodeTXT(nodeID string, port int, certHash []byte) []string {
-	return []string{"id=" + nodeID, "rpc=" + strconv.Itoa(port), "cert=" + hex.EncodeToString(certHash[:pinPrefixLength]), "v=1"}
+// encodeTXT 只在显示名可被对端接受时才附带 name=，旧解码器忽略该字段。
+func encodeTXT(nodeID string, port int, certHash []byte, name string) []string {
+	txt := []string{"id=" + nodeID, "rpc=" + strconv.Itoa(port), "cert=" + hex.EncodeToString(certHash[:pinPrefixLength]), "v=1"}
+	if identity.ValidDisplayName(name) {
+		txt = append(txt, "name="+name)
+	}
+	return txt
 }
 
 func decodeTXT(txt []string) (advertisement, error) {
 	var result advertisement
-	var id, port, pin, version string
+	var id, port, pin, version, name string
 	for _, field := range txt {
 		key, value, ok := strings.Cut(field, "=")
 		if !ok {
@@ -37,6 +45,8 @@ func decodeTXT(txt []string) (advertisement, error) {
 			slot = &pin
 		case "v":
 			slot = &version
+		case "name":
+			slot = &name
 		default:
 			continue
 		}
@@ -62,6 +72,9 @@ func decodeTXT(txt []string) (advertisement, error) {
 		return result, fmt.Errorf("invalid certificate pin prefix: %w", err)
 	}
 	result.nodeID, result.port = id, rpc
+	if identity.ValidDisplayName(name) {
+		result.name = name
+	}
 	return result, nil
 }
 

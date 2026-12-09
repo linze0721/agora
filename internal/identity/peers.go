@@ -7,6 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"go.etcd.io/bbolt"
 
@@ -50,21 +53,45 @@ func (s *PeerStore) Get(nodeID string) (*contracts.PeerRecord, error) {
 
 // Put 整条覆盖。Trusted 记录必须带 32 字节 Ed25519Pub 且 NodeID == NodeIDFromPub(Ed25519Pub)：
 // 下游（sync 验签等）依赖此不变式，信任路径须先从握手拿到公钥再 Put。
+// 基于已存记录修改时用 Update，Get 后 Put 会覆盖其间其他写入者（mDNS、Join）的结果。
 func (s *PeerStore) Put(rec *contracts.PeerRecord) error {
 	if rec.NodeID == "" {
 		return errors.New("put peer: empty node id")
 	}
-	if rec.Trusted && (len(rec.Ed25519Pub) != ed25519.PublicKeySize || NodeIDFromPub(rec.Ed25519Pub) != rec.NodeID) {
-		return fmt.Errorf("put peer %s: trusted record needs ed25519 pub matching node id", rec.NodeID)
-	}
-	v, err := json.Marshal(rec)
+	return s.Update(rec.NodeID, func(*contracts.PeerRecord, bool) (*contracts.PeerRecord, error) { return rec, nil })
+}
+
+// Update 在单个写事务里读-改-写 nodeID 的记录。fn 收到已存记录的副本（found=false 时是只填了
+// NodeID 的新记录），返回要写入的记录；返回 nil 表示不写，返回错误则原样中止。
+// 写入的记录须保持 NodeID 不变并满足 Put 的 Trusted 不变式。
+func (s *PeerStore) Update(nodeID string, fn func(rec *contracts.PeerRecord, found bool) (*contracts.PeerRecord, error)) error {
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket(store.BucketPeers)
+		rec := &contracts.PeerRecord{NodeID: nodeID}
+		v := b.Get([]byte(nodeID))
+		if v != nil {
+			if err := json.Unmarshal(v, rec); err != nil {
+				return err
+			}
+		}
+		next, err := fn(rec, v != nil)
+		if err != nil || next == nil {
+			return err
+		}
+		if next.NodeID != nodeID {
+			return fmt.Errorf("record node id changed to %q", next.NodeID)
+		}
+		if next.Trusted && (len(next.Ed25519Pub) != ed25519.PublicKeySize || NodeIDFromPub(next.Ed25519Pub) != nodeID) {
+			return errors.New("trusted record needs ed25519 pub matching node id")
+		}
+		nv, err := json.Marshal(next)
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte(nodeID), nv)
+	})
 	if err != nil {
-		return fmt.Errorf("put peer %s: %w", rec.NodeID, err)
-	}
-	if err := s.db.Update(func(tx *bbolt.Tx) error {
-		return tx.Bucket(store.BucketPeers).Put([]byte(rec.NodeID), v)
-	}); err != nil {
-		return fmt.Errorf("put peer %s: %w", rec.NodeID, err)
+		return fmt.Errorf("update peer %s: %w", nodeID, err)
 	}
 	return nil
 }
@@ -91,27 +118,42 @@ func (s *PeerStore) List() ([]*contracts.PeerRecord, error) {
 
 // Revoke 标记吊销并撤销信任；保留记录以便拒绝其后续连接。未知 nodeID 返回 ErrPeerNotFound。
 func (s *PeerStore) Revoke(nodeID string) error {
-	err := s.db.Update(func(tx *bbolt.Tx) error {
-		b := tx.Bucket(store.BucketPeers)
-		v := b.Get([]byte(nodeID))
-		if v == nil {
-			return ErrPeerNotFound
-		}
-		var rec contracts.PeerRecord
-		if err := json.Unmarshal(v, &rec); err != nil {
-			return err
+	return s.Update(nodeID, func(rec *contracts.PeerRecord, found bool) (*contracts.PeerRecord, error) {
+		if !found {
+			return nil, ErrPeerNotFound
 		}
 		rec.Revoked, rec.Trusted = true, false
-		nv, err := json.Marshal(&rec)
-		if err != nil {
-			return err
-		}
-		return b.Put([]byte(nodeID), nv)
+		return rec, nil
 	})
-	if err != nil {
-		return fmt.Errorf("revoke peer %s: %w", nodeID, err)
+}
+
+// MaxDisplayNameLen 是对端自报显示名的字节上限（mDNS TXT 单串上限 255，留出 "name=" 余量）。
+const MaxDisplayNameLen = 64
+
+// ValidDisplayName 报告对端自报的显示名能否落库：非空、合法 UTF-8、不超长、无控制字符。
+func ValidDisplayName(name string) bool {
+	if name == "" || len(name) > MaxDisplayNameLen || !utf8.ValidString(name) {
+		return false
 	}
-	return nil
+	return !strings.ContainsFunc(name, unicode.IsControl)
+}
+
+// SetDisplayName 在同一事务里只改已知 peer 的显示名，信任、吊销、pin 与地址保持不变。
+// 显示名只是寻址提示；未知 nodeID 返回 ErrPeerNotFound，名字无效或未变时不写。
+func (s *PeerStore) SetDisplayName(nodeID, name string) error {
+	if !ValidDisplayName(name) {
+		return fmt.Errorf("set display name of %s: invalid name %q", nodeID, name)
+	}
+	return s.Update(nodeID, func(rec *contracts.PeerRecord, found bool) (*contracts.PeerRecord, error) {
+		if !found {
+			return nil, ErrPeerNotFound
+		}
+		if rec.DisplayName == name {
+			return nil, nil
+		}
+		rec.DisplayName = name
+		return rec, nil
+	})
 }
 
 // VerifyPeerCert 握手 pin 校验：受信且哈希一致 → nil；未知/未信任/已吊销 → ErrUntrusted；哈希不符 → ErrCertMismatch。

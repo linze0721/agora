@@ -43,6 +43,23 @@ func (s *TokenStore) Lookup(token string) (agent string, ok bool) {
 	return agent, err == nil && agent != ""
 }
 
+// TokenFor returns a token registered for the agent name. With several tokens
+// for one agent it deterministically picks the lowest.
+func (s *TokenStore) TokenFor(name string) (token string, ok bool) {
+	prefix := []byte(tokenPrefix)
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		c := tx.Bucket(store.BucketConfig).Cursor()
+		for k, v := c.Seek(prefix); bytes.HasPrefix(k, prefix); k, v = c.Next() {
+			if string(v) == name {
+				token = string(k[len(prefix):])
+				return nil
+			}
+		}
+		return nil
+	})
+	return token, err == nil && token != ""
+}
+
 func (s *TokenStore) Revoke(token string) error {
 	if err := s.db.Update(func(tx *bbolt.Tx) error {
 		return tx.Bucket(store.BucketConfig).Delete([]byte(tokenPrefix + token))

@@ -5,11 +5,14 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 
 	"connectrpc.com/connect"
@@ -56,11 +59,74 @@ func loadNode(cfgPath string) (*node, error) {
 	if err != nil {
 		return nil, err
 	}
-	id, err := identity.LoadOrCreate(db, cfg.DisplayName)
+	id, err := loadNodeIdentity(cfg, db)
 	if err != nil {
+		db.Close()
 		return nil, fmt.Errorf("identity: %w", err)
 	}
 	return &node{cfg: cfg, db: db, id: id, box: mbx.New(db), peers: identity.NewPeerStore(db)}, nil
+}
+
+// identityPath 是节点身份文件（CONTROLPLANE §1），无锁，serve 在线时 CLI 也能读。
+func identityPath(cfg *config.Config) string {
+	return filepath.Join(cfg.DataDir, "identity.json")
+}
+
+// loadNodeIdentity 加载文件身份。文件不存在时一次性从 db 迁移：db 里已有身份则导出它，
+// 没有则 db 版生成后导出，db 与文件始终是同一份身份。
+func loadNodeIdentity(cfg *config.Config, db *store.DB) (*identity.Identity, error) {
+	path := identityPath(cfg)
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		legacy, err := identity.LoadOrCreate(db, "")
+		if err != nil {
+			return nil, err
+		}
+		if err := legacy.ExportToFile(path); err != nil && !errors.Is(err, fs.ErrExist) {
+			return nil, err
+		}
+	}
+	return identity.LoadOrCreateFile(path, cfg.DisplayName)
+}
+
+// loadCLIIdentity 只读身份文件与配置，不开 db，节点在线时也可用。
+func loadCLIIdentity(cfgPath string) (*identity.Identity, *config.Config, error) {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	id, err := identity.LoadFile(identityPath(cfg))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, fmt.Errorf("本机身份文件不存在；请先运行一次 agora serve: %w", err)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return id, cfg, nil
+}
+
+// ensureCLIToken 确保 agent `cli` 有 token，并把它原子写到 cliTokenPath（0600，纯 token）。
+func ensureCLIToken(cfg *config.Config, tokens *mcp.TokenStore) error {
+	token, ok := tokens.TokenFor("cli")
+	if !ok {
+		var err error
+		if token, err = tokens.Add("cli"); err != nil {
+			return err
+		}
+	}
+	path := cliTokenPath(cfg)
+	file, err := os.CreateTemp(filepath.Dir(path), ".cli-token-*") // CreateTemp 以 0600 创建
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, err = file.WriteString(token)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
 }
 
 func ensureDir(dir string) error {
@@ -184,6 +250,9 @@ func serve(ctx context.Context, cfgPath string) error {
 	defer svc.Close()
 
 	tokens := mcp.NewTokenStore(n.db)
+	if err := ensureCLIToken(n.cfg, tokens); err != nil {
+		return fmt.Errorf("cli token: %w", err)
+	}
 
 	// 本机 agent 入口（明文 loopback）
 	localMux := mcp.NewLocalMux(svc, tokens)

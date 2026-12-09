@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"time"
 
@@ -67,7 +68,18 @@ func (s *Server) Join(ctx context.Context, req *connect.Request[agorav1.JoinRequ
 	if code == "" {
 		return reject("invalid or expired invite"), nil
 	}
-	if err := s.peers.Put(peer); err != nil {
+	// Merge in one transaction: mDNS may have stored this peer's name and
+	// addresses meanwhile, and must not race the trust write either.
+	if err := s.peers.Update(nodeID, func(rec *contracts.PeerRecord, _ bool) (*contracts.PeerRecord, error) {
+		rec.Ed25519Pub, rec.CertHash = peer.Ed25519Pub, peer.CertHash
+		rec.Trusted, rec.Revoked, rec.TrustedAt = true, false, peer.TrustedAt
+		for _, addr := range peer.Addrs {
+			if !slices.Contains(rec.Addrs, addr) {
+				rec.Addrs = append(rec.Addrs, addr)
+			}
+		}
+		return rec, nil
+	}); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist trusted peer: %w", err))
 	}
 	hostID, hostHash := s.id.NodeID(), s.id.CertHash()

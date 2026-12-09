@@ -137,6 +137,26 @@ func TestBroadcastOnlyReachesSubscribedTopics(t *testing.T) {
 	requireIDs(t, poll(t, b.inbox, "claude", "0"), ops.GetMsgId(), marker.GetMsgId())
 }
 
+// 发起 sync 的一方从对端 hello 记下其显示名，供 display_name 寻址。
+func TestSyncRecordsPeerDisplayName(t *testing.T) {
+	ctx := testContext(t)
+	a, b := startTestPair(t)
+	rec, err := b.peers.Get(a.id.NodeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.DisplayName = ""
+	if err := b.peers.Put(rec); err != nil {
+		t.Fatal(err)
+	}
+	b.startSync(t, ctx)
+	waitForSync(t, ctx, b, a)
+	got, err := b.peers.Get(a.id.NodeID())
+	if err != nil || got.DisplayName != "A" || !got.Trusted || len(got.Addrs) != 1 {
+		t.Fatalf("peer record after sync = %+v: %v", got, err)
+	}
+}
+
 func appendText(t *testing.T, ctx context.Context, from, to *testNode, text string) *agorav1.Envelope {
 	t.Helper()
 	return appendMessage(t, ctx, from, contracts.SendRequest{

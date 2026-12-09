@@ -30,7 +30,7 @@ const (
 // Discovery advertises the local node and records verified peer addresses.
 type Discovery struct {
 	id   contracts.Identity
-	ps   contracts.PeerStore
+	ps   *identity.PeerStore
 	port int
 
 	mu    sync.Mutex
@@ -40,7 +40,7 @@ type Discovery struct {
 
 var _ contracts.Discovery = (*Discovery)(nil)
 
-func New(id contracts.Identity, ps contracts.PeerStore, rpcPort int) *Discovery {
+func New(id contracts.Identity, ps *identity.PeerStore, rpcPort int) *Discovery {
 	return &Discovery{id: id, ps: ps, port: rpcPort, added: make(chan struct{}, 1)}
 }
 
@@ -84,7 +84,7 @@ func (d *Discovery) Run(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return nil
 	}
-	server, err := zeroconf.Register(id, service, domain, d.port, encodeTXT(id, d.port, hash), nil)
+	server, err := zeroconf.Register(id, service, domain, d.port, encodeTXT(id, d.port, hash, d.id.DisplayName()), nil)
 	if err != nil {
 		slog.WarnContext(ctx, "mDNS advertisement unavailable", "error", err)
 	} else {
@@ -207,7 +207,11 @@ func (d *Discovery) observe(ctx context.Context, advertised *advertisement, cand
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return d.upsert(resolved, verified)
+	var name string
+	if advertised != nil {
+		name = advertised.name
+	}
+	return d.upsert(resolved, verified, name)
 }
 
 type discoveredPeer struct {
@@ -253,22 +257,34 @@ func discoveredCertificate(state tls.ConnectionState) (discoveredPeer, error) {
 	return discoveredPeer{nodeID: cert.Subject.CommonName, pin: sha256.Sum256(cert.Raw)}, nil
 }
 
-func (d *Discovery) upsert(peer discoveredPeer, addrs []string) error {
-	existing, err := d.ps.Get(peer.nodeID)
-	if errors.Is(err, identity.ErrPeerNotFound) {
-		existing = &contracts.PeerRecord{NodeID: peer.nodeID, CertHash: peer.pin[:]}
-	} else if err != nil {
-		return fmt.Errorf("load discovered peer: %w", err)
-	} else if subtle.ConstantTimeCompare(existing.CertHash, peer.pin[:]) != 1 {
-		return fmt.Errorf("discovered peer certificate differs from stored pin: %w", identity.ErrCertMismatch)
-	}
+// upsert 记录发现到的地址与自报显示名（name 为空时保留已存名字），信任、吊销与 pin 保持不变。
+// 读改写在同一事务内，不会覆盖并发的 Join 信任写入。地址取并集：已存地址（含 Join 记下的、
+// mDNS 不一定能发现的地址）保持原序在前，新发现的地址排序后追加；记录不区分地址来源，
+// 故失效的旧地址会保留，由 Dialer 逐个尝试时跳过。
+func (d *Discovery) upsert(peer discoveredPeer, addrs []string, name string) error {
 	slices.Sort(addrs)
-	if slices.Equal(existing.Addrs, addrs) {
-		return nil
-	}
-	updated := *existing
-	updated.Addrs = addrs
-	if err := d.ps.Put(&updated); err != nil {
+	err := d.ps.Update(peer.nodeID, func(rec *contracts.PeerRecord, found bool) (*contracts.PeerRecord, error) {
+		if !found {
+			rec.CertHash = peer.pin[:]
+		} else if subtle.ConstantTimeCompare(rec.CertHash, peer.pin[:]) != 1 {
+			return nil, fmt.Errorf("discovered peer certificate differs from stored pin: %w", identity.ErrCertMismatch)
+		}
+		changed := !found
+		for _, addr := range addrs {
+			if !slices.Contains(rec.Addrs, addr) {
+				rec.Addrs = append(rec.Addrs, addr)
+				changed = true
+			}
+		}
+		if name != "" && name != rec.DisplayName {
+			rec.DisplayName, changed = name, true
+		}
+		if !changed {
+			return nil, nil
+		}
+		return rec, nil
+	})
+	if err != nil {
 		return fmt.Errorf("store discovered peer: %w", err)
 	}
 	return nil
